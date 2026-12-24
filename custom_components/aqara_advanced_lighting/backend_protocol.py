@@ -61,6 +61,10 @@ class DeviceBackend(Protocol):
         """Whether entity-to-device mapping has completed."""
         ...
 
+    async def async_get_t2_strip_segment_count(self, entity_id: str) -> int:
+        """Read the installed zone count, without a guessed fallback."""
+        ...
+
     # --- Effects ---
 
     async def async_send_effect(

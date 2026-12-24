@@ -19,6 +19,8 @@ CLUSTER_MANU_SPECIFIC_LUMI = 0xFCC0
 # ep_attribute of the integration's 0xFCC0 cluster. zha_backend uses it to
 # tell our cluster from the zha-quirks built-in one on a resolved device.
 AQARA_CLUSTER_EP_ATTRIBUTE = "aqara_opple"
+T2_CLUSTER_ID = 0xFC0F
+T2_EP_ATTRIBUTE = "aqara_strip_t2"
 
 # Track registration state to avoid duplicate registration
 _quirks_registered = False
@@ -57,7 +59,9 @@ def register_quirks() -> None:
         import zigpy.types as t
         from zhaquirks.builder import QuirkBuilder
         from zhaquirks.clusters import CustomCluster
-        from zigpy.zcl.foundation import BaseAttributeDefs, ZCLAttributeDef
+        from zigpy.zcl.foundation import (
+            BaseAttributeDefs, BaseCommandDefs, ZCLAttributeDef, ZCLCommandDef,
+        )
     except ImportError:
         _LOGGER.warning(
             "zigpy/zhaquirks not available, ZHA quirks will not be registered. "
@@ -77,6 +81,39 @@ def register_quirks() -> None:
         return ZCLAttributeDef(
             id=attr_id, type=attr_type, manufacturer_code=AQARA_MANUFACTURER_CODE
         )
+
+    class StripT2Cluster(CustomCluster):
+        """T2 scene preview and audio controls, distinct from Opple."""
+
+        cluster_id = T2_CLUSTER_ID
+        ep_attribute = T2_EP_ATTRIBUTE
+
+        class AttributeDefs(BaseAttributeDefs):
+            installed_segments = _aqara_attribute(0x12, t.LVBytes)
+            music_enabled = _aqara_attribute(0x13, t.Bool)
+            music_effect = _aqara_attribute(0x15, t.enum8)
+
+        class ServerCommandDefs(BaseCommandDefs):
+            preview = ZCLCommandDef(
+                id=0x0A,
+                schema={"scene": t.LongOctetString},
+                manufacturer_code=AQARA_MANUFACTURER_CODE,
+            )
+            stop = ZCLCommandDef(
+                id=0x0C, schema={}, manufacturer_code=AQARA_MANUFACTURER_CODE
+            )
+
+        class ClientCommandDefs(BaseCommandDefs):
+            preview_result = ZCLCommandDef(
+                id=0x0B,
+                schema={"status": t.uint8_t},
+                manufacturer_code=AQARA_MANUFACTURER_CODE,
+            )
+            stop_result = ZCLCommandDef(
+                id=0x0D,
+                schema={"status": t.uint8_t},
+                manufacturer_code=AQARA_MANUFACTURER_CODE,
+            )
 
     class AqaraLumiCluster(CustomCluster):
         """Aqara manufacturer-specific cluster (0xFCC0).
@@ -318,6 +355,12 @@ def register_quirks() -> None:
     registered_count = 0
 
     for manufacturer in _MANUFACTURERS:
+        (
+            QuirkBuilder(manufacturer, "lumi.models.4447_6212")
+            .replaces(StripT2Cluster)
+            .add_to_registry()
+        )
+        registered_count += 1
         # T1M models: dimming range + durations + power-on behavior
         for model in _T1M_MODELS:
             (

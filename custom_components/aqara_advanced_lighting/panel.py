@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from .user_preferences_store import UserPreferencesStore
 
 from .audio_mode_handlers import serialise_mode_registry
-from .mqtt_backend import MQTTBackend
+from .backend_protocol import DeviceBackend
 from .preset_store import get_preset_store
 from .user_preferences_store import _UNSET
 
@@ -1696,7 +1696,7 @@ class SupportedEntitiesView(HomeAssistantView):
 
         supported_entities: dict[str, dict[str, Any]] = {}
         instances: list[dict[str, Any]] = []
-        t2_strips: dict[str, MQTTBackend] = {}
+        t2_strips: dict[str, DeviceBackend] = {}
 
         # Iterate over all config entries for this integration
         entries_data = hass.data[DOMAIN].get("entries", {})
@@ -1784,7 +1784,7 @@ class SupportedEntitiesView(HomeAssistantView):
                 from .light_capabilities import get_segment_count
 
                 segment_count = get_segment_count(model_id)
-                if model_id == MODEL_T2_STRIP and isinstance(backend, MQTTBackend):
+                if model_id == MODEL_T2_STRIP:
                     t2_strips[entity_id] = backend
 
                 supported_entities[entity_id] = {
@@ -1797,7 +1797,7 @@ class SupportedEntitiesView(HomeAssistantView):
                     "segment_count": segment_count,
                 }
 
-        async def load_t2_segment_count(entity_id: str, backend: MQTTBackend) -> None:
+        async def load_t2_segment_count(entity_id: str, backend: DeviceBackend) -> None:
             try:
                 async with asyncio.timeout(5):
                     count = await backend.async_get_t2_strip_segment_count(entity_id)

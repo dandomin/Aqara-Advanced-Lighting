@@ -611,11 +611,8 @@ async def _get_actual_segment_count(
     are cached since physical strip length rarely changes.
     """
     if model_id == MODEL_T2_STRIP:
-        from ..mqtt_backend import MQTTBackend
-
         backend, _, _ = _get_instance_components_for_entity(hass, entity_id)
-        if isinstance(backend, MQTTBackend):
-            return await backend.async_get_t2_strip_segment_count(entity_id)
+        return await backend.async_get_t2_strip_segment_count(entity_id)
 
     base_count = get_segment_count(model_id)
     if base_count != 0:

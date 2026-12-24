@@ -126,6 +126,10 @@ class SegmentSequenceManager(BaseSequenceManager[SegmentSequence]):
                 )
                 await asyncio.sleep(0.1)
             except Exception as ex:
+                if is_t2:
+                    self._t2_frames.pop(entity_id, None)
+                    self._total_segments.pop(entity_id, None)
+                    raise
                 _LOGGER.warning(
                     "Failed to clear segments for %s: %s", entity_id, ex
                 )
@@ -497,7 +501,6 @@ class SegmentSequenceManager(BaseSequenceManager[SegmentSequence]):
         """
         from .light_capabilities import get_segment_count
         from .const import MODEL_T1_STRIP
-        from .mqtt_backend import MQTTBackend
         from homeassistant.helpers import entity_registry as er
 
         try:
@@ -508,7 +511,7 @@ class SegmentSequenceManager(BaseSequenceManager[SegmentSequence]):
                 )
                 return 0
 
-            if aqara_device.model_id == MODEL_T2_STRIP and isinstance(self.backend, MQTTBackend):
+            if aqara_device.model_id == MODEL_T2_STRIP:
                 return await self.backend.async_get_t2_strip_segment_count(entity_id)
 
             base_count = get_segment_count(aqara_device.model_id)

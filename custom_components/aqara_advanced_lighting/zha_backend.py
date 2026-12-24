@@ -9,20 +9,25 @@ Aqara manufacturer code automatically.
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Iterable
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import CONNECTION_ZIGBEE
 
+from . import t2_strip
 from .const import (
     DOMAIN,
     MODEL_FRIENDLY_NAMES,
+    MODEL_T1_STRIP,
     MODEL_T1M_20_SEGMENT,
     MODEL_T1M_26_SEGMENT,
-    MODEL_T1_STRIP,
     MODEL_T2_BULB_E26,
     MODEL_T2_BULB_E27,
     MODEL_T2_BULB_GU10_110V,
@@ -31,31 +36,33 @@ from .const import (
     MODEL_T2_CCT_E27,
     MODEL_T2_CCT_GU10_110V,
     MODEL_T2_CCT_GU10_230V,
+    MODEL_T2_STRIP,
     MUSIC_SYNC_EFFECT_ENUM,
     MUSIC_SYNC_SENSITIVITY_ENUM,
     T1M_MODELS,
 )
-from .transition_utils import (
-    apply_cct_step,
-    make_service_apply_callback,
-    turn_off_light,
-)
 from .models import AqaraDevice, DynamicEffect, RGBColor, SegmentColor
-from .mqtt_backend import SUPPORTED_MODELS
-from .segment_utils import parse_segment_range
+from .mqtt_backend import SUPPORTED_MODELS as MQTT_MODELS
 from .payload_builder import (
     build_effect_colors_payload,
     build_effect_segments_mask,
     build_strip_segment_packet,
     build_t1m_segment_packet,
 )
-from .quirks import AQARA_CLUSTER_EP_ATTRIBUTE
+from .quirks import AQARA_CLUSTER_EP_ATTRIBUTE, T2_CLUSTER_ID, T2_EP_ATTRIBUTE
+from .segment_utils import parse_segment_range
+from .transition_utils import (
+    apply_cct_step,
+    make_service_apply_callback,
+    turn_off_light,
+)
 
 if TYPE_CHECKING:
     from .entity_controller import EntityController
     from .models import AqaraLightingConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
+SUPPORTED_MODELS = MQTT_MODELS | {MODEL_T2_STRIP}
 
 # Aqara manufacturer-specific Zigbee cluster ID
 CLUSTER_MANU_SPECIFIC_LUMI = 0xFCC0
@@ -179,6 +186,16 @@ def _get_effect_enum(device_family: str) -> dict[str, int]:
         case _:
             return {}
 
+def _has_t2_cluster(endpoint: Any) -> bool:
+    cluster = endpoint.in_clusters.get(T2_CLUSTER_ID) if endpoint else None
+    return (
+        getattr(cluster, "ep_attribute", None) == T2_EP_ATTRIBUTE
+        and {0x12, 0x13, 0x15}.issubset(getattr(cluster, "attributes", {}))
+        and {0x0A, 0x0C}.issubset(getattr(cluster, "server_commands", {}))
+        and {0x0B, 0x0D}.issubset(getattr(cluster, "client_commands", {}))
+    )
+
+
 def find_devices_without_aqara_quirk(gateway: Any) -> list[str]:
     """List supported devices whose endpoint 1 lacks this integration's cluster.
 
@@ -192,12 +209,31 @@ def find_devices_without_aqara_quirk(gateway: Any) -> list[str]:
         if not model_id:
             continue
         endpoint = device.device.endpoints.get(DEFAULT_ENDPOINT)
+        if model_id == MODEL_T2_STRIP:
+            if not _has_t2_cluster(endpoint):
+                missing.append(f"{model_id} ({ieee!s})")
+            continue
         cluster = (
             endpoint.in_clusters.get(CLUSTER_MANU_SPECIFIC_LUMI) if endpoint else None
         )
         if getattr(cluster, "ep_attribute", None) != AQARA_CLUSTER_EP_ATTRIBUTE:
             missing.append(f"{model_id} ({ieee!s})")
     return missing
+
+
+async def _send_batch(tasks: Iterable[Awaitable[None]]) -> None:
+    """Finish all sends, prioritizing cancellation and unexpected failures."""
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    failures = [result for result in results if isinstance(result, BaseException)]
+    for failure in failures:
+        if isinstance(failure, asyncio.CancelledError):
+            raise failure
+    for failure in failures:
+        if not isinstance(failure, HomeAssistantError):
+            raise failure
+    if failures:
+        raise failures[0]
+
 
 class ZHABackend:
     """ZHA backend implementing the DeviceBackend protocol.
@@ -219,6 +255,7 @@ class ZHABackend:
         self.entry = entry
         self._entity_controller = entity_controller
         self._entity_to_ieee: dict[str, str] = {}
+        self._strip_locks: dict[str, asyncio.Lock] = {}
         self._mapping_retry_task: asyncio.Task | None = None
 
     # --- Lifecycle ---
@@ -249,6 +286,11 @@ class ZHABackend:
                         device.manufacturer,
                         ieee_str,
                     )
+                continue
+
+            if model_id == MODEL_T2_STRIP and not _has_t2_cluster(
+                device.device.endpoints.get(DEFAULT_ENDPOINT)
+            ):
                 continue
 
             aqara_device = AqaraDevice(
@@ -481,6 +523,13 @@ class ZHABackend:
         if not device:
             return False, "zha_device_not_found"
 
+        if device.model_id == MODEL_T2_STRIP:
+            try:
+                cluster = self._strip_cluster(ieee_str)
+            except ValueError:
+                return False, "zha_gateway_unavailable"
+            if cluster is None:
+                return False, "missing_t2_strip_quirk"
         if device.model_id not in SUPPORTED_MODELS:
             return False, f"unsupported_model_{device.model_id}"
 
@@ -528,6 +577,38 @@ class ZHABackend:
             return None
 
         return endpoint.in_clusters.get(CLUSTER_MANU_SPECIFIC_LUMI)
+
+    def _is_t2_strip(self, entity_id: str) -> bool:
+        device = self.get_device_for_entity(entity_id)
+        return device is not None and device.model_id == MODEL_T2_STRIP
+
+    def _strip_cluster(self, ieee_str: str) -> Any | None:
+        from homeassistant.components.zha.helpers import get_zha_gateway
+        from zigpy.types import EUI64
+
+        device = get_zha_gateway(self.hass).devices.get(EUI64.convert(ieee_str))
+        endpoint = device.device.endpoints.get(DEFAULT_ENDPOINT) if device else None
+        return endpoint.in_clusters[T2_CLUSTER_ID] if _has_t2_cluster(endpoint) else None
+
+    @asynccontextmanager
+    async def _strip_operation(self, entity_id: str):
+        """Serialize read/modify/verify transactions per physical strip."""
+        from zigpy.exceptions import ZigbeeException
+
+        ieee = self._entity_to_ieee.get(entity_id)
+        if not ieee or not self._is_t2_strip(entity_id):
+            raise HomeAssistantError("Not a mapped T2 strip")
+        async with self._strip_locks.setdefault(ieee, asyncio.Lock()):
+            try:
+                cluster = self._strip_cluster(ieee)
+                if cluster is None:
+                    raise HomeAssistantError("Missing T2 strip quirk")
+                async with asyncio.timeout(15):
+                    yield cluster
+            except TimeoutError as err:
+                raise HomeAssistantError("T2 strip timed out") from err
+            except (ZigbeeException, ValueError, OSError, TypeError) as err:
+                raise HomeAssistantError(f"T2 strip operation failed: {err}") from err
 
     def _get_strip_segment_count(self, ieee_str: str) -> int:
         """Get T1 Strip segment count from the cluster attribute cache.
@@ -675,6 +756,8 @@ class ZHABackend:
             entity_id: The HA entity ID
             speed: Speed value 1-100
         """
+        if self._is_t2_strip(entity_id):
+            raise HomeAssistantError("T2 strip speed requires a new preview")
         speed = max(1, min(100, speed))
         ieee_str = self._entity_to_ieee.get(entity_id)
         if not ieee_str:
@@ -707,6 +790,11 @@ class ZHABackend:
         device = self.entry.runtime_data.aqara_devices.get(ieee_str)
         if not device:
             _LOGGER.warning("Cannot send effect: device not found for %s", entity_id)
+            return
+
+        if device.model_id == MODEL_T2_STRIP:
+            async with self._strip_operation(entity_id) as cluster:
+                await t2_strip.preview(cluster, t2_strip.effect_scene(effect))
             return
 
         device_family = _get_device_family(device.model_id)
@@ -764,14 +852,19 @@ class ZHABackend:
             self.async_send_effect(entity_id, effect)
             for entity_id, effect in entity_effects
         ]
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await _send_batch(tasks)
 
     async def async_stop_effect(self, entity_id: str) -> None:
-        """Stop the active effect by sending a solid RGB color.
+        """Stop a T2 preview by command, otherwise send a solid RGB color.
 
         Overrides the dynamic effect by setting the light to a neutral
         warm white, matching the MQTT backend behavior.
         """
+        if self._is_t2_strip(entity_id):
+            async with self._strip_operation(entity_id) as cluster:
+                await t2_strip.preview(cluster, None)
+            return
+
         context = (
             self._entity_controller.create_context()
             if self._entity_controller
@@ -789,6 +882,10 @@ class ZHABackend:
         _LOGGER.debug("Stopped effect on %s by setting solid RGB color", entity_id)
 
     # --- Segments ---
+
+    async def async_get_t2_strip_segment_count(self, entity_id: str) -> int:
+        async with self._strip_operation(entity_id) as cluster:
+            return await t2_strip.segment_count(cluster)
 
     async def async_send_segment_pattern(
         self,
@@ -809,6 +906,12 @@ class ZHABackend:
         device = self.entry.runtime_data.aqara_devices.get(ieee_str)
         if not device:
             _LOGGER.warning("Cannot send segments: device not found for %s", entity_id)
+            return
+
+        if device.model_id == MODEL_T2_STRIP:
+            async with self._strip_operation(entity_id) as cluster:
+                count = await t2_strip.segment_count(cluster)
+                await t2_strip.preview(cluster, t2_strip.segment_scene(segments, count))
             return
 
         device_family = _get_device_family(device.model_id)
@@ -861,7 +964,7 @@ class ZHABackend:
             self.async_send_segment_pattern(entity_id, segs)
             for entity_id, segs in entity_segments
         ]
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await _send_batch(tasks)
 
     # --- CCT (uses shared transition logic from transition_utils) ---
 
@@ -899,7 +1002,7 @@ class ZHABackend:
         sensitivity: str,
         effect: str,
     ) -> None:
-        """Send music sync configuration to a T1 Strip device.
+        """Configure T2 music with readback or send the legacy T1 writes.
 
         Writes audio enable, effect, and sensitivity attributes to the
         manufacturer-specific cluster. Enable is written first, then
@@ -914,6 +1017,11 @@ class ZHABackend:
         ieee_str = self._entity_to_ieee.get(entity_id)
         if not ieee_str:
             _LOGGER.warning("Cannot send music sync: entity %s not mapped", entity_id)
+            return
+
+        if self._is_t2_strip(entity_id):
+            async with self._strip_operation(entity_id) as cluster:
+                await t2_strip.music(cluster, enabled, effect, sensitivity)
             return
 
         await self._write_cluster_attribute(
@@ -940,7 +1048,7 @@ class ZHABackend:
         )
 
     async def async_stop_music_sync(self, entity_id: str) -> None:
-        """Stop music sync on a T1 Strip device.
+        """Stop music sync on a strip.
 
         Args:
             entity_id: The Home Assistant entity ID
@@ -948,6 +1056,11 @@ class ZHABackend:
         ieee_str = self._entity_to_ieee.get(entity_id)
         if not ieee_str:
             _LOGGER.warning("Cannot stop music sync: entity %s not mapped", entity_id)
+            return
+
+        if self._is_t2_strip(entity_id):
+            async with self._strip_operation(entity_id) as cluster:
+                await t2_strip.music(cluster, False)
             return
 
         await self._write_cluster_attribute(ieee_str, ATTR_AUDIO_ENABLE, 0)
