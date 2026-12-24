@@ -883,6 +883,33 @@ class ZHABackend:
 
     # --- Segments ---
 
+    def is_current_zha_light(self, entity_id: str) -> bool:
+        """Check the cached route against both registries before a manual read."""
+        entity = er.async_get(self.hass).async_get(entity_id)
+        ieee = self._entity_to_ieee.get(entity_id)
+        if not ieee or not entity or entity.platform != "zha" or entity.disabled:
+            return False
+        device = self._find_zha_device(dr.async_get(self.hass), ieee)
+        return device is not None and device.id == entity.device_id
+
+    async def async_read_t2_palette(self, entity_id: str) -> dict[str, int | str]:
+        """Read only the unregistered palette attribute, without using the cache."""
+        try:
+            async with self._strip_operation(entity_id) as cluster:
+                endpoint = cluster.endpoint
+                if (
+                    cluster.cluster_id != T2_CLUSTER_ID
+                    or not cluster.is_server
+                    or endpoint.endpoint_id != DEFAULT_ENDPOINT
+                    or endpoint.device.model != MODEL_T2_STRIP
+                    or str(endpoint.device.ieee) != self._entity_to_ieee.get(entity_id)
+                ):
+                    raise HomeAssistantError("Unexpected T2 palette target")
+                return await t2_strip.read_palette(cluster)
+        except Exception:
+            # Do not surface transport details or raw response values in HA errors.
+            raise HomeAssistantError("Could not read a valid T2 palette response") from None
+
     async def async_get_t2_strip_segment_count(self, entity_id: str) -> int:
         async with self._strip_operation(entity_id) as cluster:
             return await t2_strip.segment_count(cluster)

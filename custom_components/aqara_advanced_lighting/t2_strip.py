@@ -102,6 +102,65 @@ def segment_scene(segments: list[SegmentColor], count: int) -> bytes:
     return _frame(bytes([1, 0, 0xA4, 0, 3, 1, 4, 15, n, 16, 128 + n]) + b"".join(runs))
 
 
+_PALETTE_ATTRIBUTE = 0x0017
+_MAX_PALETTE_BYTES = 256
+
+
+def _lossless_type(typed: Any) -> bool:
+    """Accept binary and integer values, including nested ZCL collections."""
+    # Text and floats can lose bytes before zigpy returns the decoded record.
+    if typed.type == 0x4C:  # structure of individually typed values
+        return all(_lossless_type(item) for item in typed.value)
+    if typed.type in (0x48, 0x50, 0x51):  # array, set or bag
+        return _lossless_collection(typed.value)
+    return _binary_type(typed.type)
+
+
+def _lossless_collection(collection: Any) -> bool:
+    """Zigpy stores one shared element type and unwrapped collection members."""
+    if collection.type == 0x4C:
+        return all(
+            _lossless_type(field)
+            for structure in collection.value
+            for field in structure
+        )
+    if collection.type in (0x48, 0x50, 0x51):
+        return all(_lossless_collection(item) for item in collection.value)
+    return _binary_type(collection.type)
+
+
+def _binary_type(code: int) -> bool:
+    return 0x08 <= code <= 0x0F or 0x18 <= code <= 0x31 or code in (0x41, 0x43)
+
+
+async def read_palette(cluster: Any) -> dict[str, int | str]:
+    """Return the ZCL type and serialized value, including any length prefix."""
+    from zigpy.zcl import foundation
+
+    reply = await cluster.read_attributes_raw(
+        [_PALETTE_ATTRIBUTE], manufacturer=AQARA_MANUFACTURER_CODE, timeout=3.5, retries=0
+    )
+    schema = foundation.GENERAL_COMMANDS[foundation.GeneralCommand.Read_Attributes_rsp].schema
+    if not isinstance(reply, schema) or len(reply.status_records) != 1:
+        raise ValueError("Expected one read attribute record")
+    record = reply.status_records[0]
+    if (
+        not isinstance(record, foundation.ReadAttributeRecord)
+        or record.attrid != _PALETTE_ATTRIBUTE
+        or record.status != foundation.Status.SUCCESS
+        or not isinstance(record.value, foundation.TypeValue)
+        or not _lossless_type(record.value)
+    ):
+        raise ValueError("Invalid palette record")
+    encoded = record.value.serialize()
+    if not 1 < len(encoded) <= _MAX_PALETTE_BYTES + 1:
+        raise ValueError("Invalid palette size")
+    decoded, remaining = foundation.TypeValue.deserialize(encoded)
+    if remaining or decoded != record.value or decoded.serialize() != encoded:
+        raise ValueError("Palette did not round-trip")
+    return {"zcl_type": encoded[0], "payload_hex": encoded[1:].hex()}
+
+
 async def _read(cluster: Any, *attrs: int) -> dict:
     values, failures = await cluster.read_attributes(
         list(attrs), manufacturer=AQARA_MANUFACTURER_CODE, allow_cache=False

@@ -12,7 +12,7 @@ import zigpy.device
 from homeassistant.exceptions import HomeAssistantError
 from zigpy import types
 
-from custom_components.aqara_advanced_lighting.const import MODEL_T2_STRIP
+from custom_components.aqara_advanced_lighting.const import DOMAIN, MODEL_T2_STRIP
 from custom_components.aqara_advanced_lighting.light_capabilities import (
     get_device_capabilities,
 )
@@ -144,6 +144,142 @@ def backend(cluster):
         "homeassistant.components.zha.helpers.get_zha_gateway", return_value=gateway
     ):
         yield backend
+
+
+async def test_palette_service(hass, backend, cluster):
+    import voluptuous as vol
+    from homeassistant.core import SupportsResponse
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+    from pytest_homeassistant.common import MockConfigEntry
+    from custom_components.aqara_advanced_lighting import async_unload_entry
+    from custom_components.aqara_advanced_lighting.services import async_setup_services
+
+    name = "read_t2_palette"
+    instance = {"backend": backend}
+    hass.data[DOMAIN] = {"entries": {"test": instance}, "entity_routing": {ENTITY: "test"}}
+    backend.hass = hass
+    _, reply = cluster.deserialize(bytes.fromhex("1c5f110701170000410200ff"))
+
+    async def call(data, response=True):
+        return await hass.services.async_call(
+            DOMAIN, name, data, blocking=True, return_response=response
+        )
+
+    with patch.object(cluster.endpoint, "request", AsyncMock(return_value=reply)) as tx:
+        await async_setup_services(hass)
+        assert hass.services.supports_response(DOMAIN, name) is SupportsResponse.ONLY
+        for data in ({}, {"entity_id": [ENTITY]}, {"entity_id": "switch.other"},
+                     {"entity_id": ENTITY, "attribute": 0x12}):
+            with pytest.raises(vol.Invalid):
+                await call(data)
+        with pytest.raises(HomeAssistantError):
+            await call({"entity_id": ENTITY}, response=False)
+        with pytest.raises(HomeAssistantError):
+            await call({"entity_id": "light.unknown"})
+        instance["backend"] = MagicMock()
+        with pytest.raises(HomeAssistantError):
+            await call({"entity_id": ENTITY})
+        tx.assert_not_awaited()
+        instance["backend"] = backend
+        # A stale routing entry must not trigger a read after removal or rename.
+        with pytest.raises(HomeAssistantError):
+            await call({"entity_id": ENTITY})
+        tx.assert_not_awaited()
+        entry = MockConfigEntry(domain="zha", data={})
+        entry.add_to_hass(hass)
+        device = dr.async_get(hass).async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={("zha", str(cluster.endpoint.device.ieee))},
+        )
+        light = er.async_get(hass).async_get_or_create(
+            "light", "zha", "strip", suggested_object_id="strip",
+            device_id=device.id, config_entry=entry,
+        )
+        assert light.entity_id == ENTITY
+        for _ in range(2):
+            assert await call({"entity_id": ENTITY}) == {"zcl_type": 65, "payload_hex": "0200ff"}
+        assert tx.await_count == 2
+
+        # Services persist across entry reloads, but the old route must be gone.
+        assert await async_unload_entry(hass, MockConfigEntry(domain=DOMAIN, entry_id="test"))
+        assert hass.services.supports_response(DOMAIN, name) is SupportsResponse.ONLY
+        assert not hass.data[DOMAIN]["entries"]
+        assert ENTITY not in hass.data[DOMAIN]["entity_routing"]
+        assert backend.get_device_for_entity(ENTITY) is None
+        with pytest.raises(HomeAssistantError):
+            await call({"entity_id": ENTITY})
+        assert tx.await_count == 2
+
+
+@pytest.mark.parametrize("typed", [
+    "410300ff01", "43030000ff01", "482102003412ffff", "213412", "4c020021341220ff",
+    pytest.param("484c0500" + "0200210100210200" * 5, id="five-xy-structures"),
+    pytest.param("48480500" + "21020001000200" * 5, id="five-uint16-arrays"),
+])
+async def test_palette_read(backend, cluster, typed):
+    assert 0x17 not in cluster.attributes
+    _, reply = cluster.deserialize(bytes.fromhex("1c5f110701170000" + typed))
+    assert reply.status_records[0].value.serialize() == bytes.fromhex(typed)
+    with patch.object(cluster.endpoint, "request", AsyncMock(return_value=reply)) as tx:
+        result = await backend.async_read_t2_palette(ENTITY)
+        assert result == {"zcl_type": int(typed[:2], 16), "payload_hex": typed[2:]}
+        tx.assert_awaited_once()
+        data = tx.call_args.kwargs["data"]
+        assert data == bytes.fromhex("045f11") + data[3:4] + bytes.fromhex("001700")
+        assert tx.call_args.kwargs["cluster"] == 0xFC0F
+        assert tx.call_args.kwargs["expect_reply"] is True
+        assert tx.call_args.kwargs["retries"] == 0
+
+
+async def test_palette_inconsistent_type(backend, cluster):
+    _, reply = cluster.deserialize(bytes.fromhex("1c5f110701170000213412"))
+    reply.status_records[0].value.type = types.uint8_t(0x20)
+    with patch.object(cluster.endpoint, "request", AsyncMock(return_value=reply)):
+        with pytest.raises(HomeAssistantError):
+            await backend.async_read_t2_palette(ENTITY)
+
+
+@pytest.mark.parametrize("body", [
+    "0b0000", "01", "011800002001", "01170086", "0117000020011700002002",
+    "01170000ff", "0117000000", "011700004202ff00", "01170000430101" + "ab" * 257,
+    "01170000f1" + "00" * 16,
+    pytest.param("01170000484c020001002101000100420161", id="text-in-second-structure"),
+    pytest.param("011700004848020021010001003901000000803f", id="float-in-second-array"),
+    pytest.param("0117000048480100420000", id="empty-nested-text-array"),
+])
+async def test_palette_bad_reply(backend, cluster, body):
+    _, reply = cluster.deserialize(bytes.fromhex("1c5f1107" + body))
+    with patch.object(cluster.endpoint, "request", AsyncMock(return_value=reply)) as tx:
+        with pytest.raises(HomeAssistantError):
+            await backend.async_read_t2_palette(ENTITY)
+        tx.assert_awaited_once()
+
+
+@pytest.mark.parametrize("failure", [TimeoutError(), KeyError("private"), ValueError("private")])
+async def test_palette_error(backend, cluster, failure):
+    with patch.object(cluster.endpoint, "request", AsyncMock(side_effect=failure)) as tx:
+        with pytest.raises(HomeAssistantError) as exc:
+            await backend.async_read_t2_palette(ENTITY)
+        assert "private" not in str(exc.value)
+        tx.assert_awaited_once()
+
+
+@pytest.mark.parametrize("bad", ["entity", "mapped_model", "model", "cluster", "server", "endpoint"])
+async def test_palette_target(backend, cluster, bad):
+    if bad == "mapped_model":
+        backend.get_device_for_entity(ENTITY).model_id = "other"
+    elif bad == "model":
+        cluster.endpoint.device.model = "other"
+    elif bad == "cluster":
+        cluster.cluster_id = 0xFFFF
+    elif bad == "server":
+        cluster._type = zigpy.zcl.ClusterType.Client
+    elif bad == "endpoint":
+        cluster.endpoint._endpoint_id = 2
+    with patch.object(cluster.endpoint, "request", AsyncMock()) as tx:
+        with pytest.raises(HomeAssistantError):
+            await backend.async_read_t2_palette("light.other" if bad == "entity" else ENTITY)
+        tx.assert_not_awaited()
 
 
 async def test_unavailable_gateway(backend):

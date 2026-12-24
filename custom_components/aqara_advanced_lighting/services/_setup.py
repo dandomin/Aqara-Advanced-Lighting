@@ -6,7 +6,9 @@ import logging
 import voluptuous as vol
 
 from homeassistant.const import ATTR_ENTITY_ID
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers import config_validation as cv
 
 from ..const import (
@@ -91,6 +93,27 @@ _LOGGER = logging.getLogger(__name__)
 async def async_setup_services(hass: HomeAssistant) -> None:
     """Register all Aqara Advanced Lighting services."""
     _LOGGER.debug("Setting up Aqara Advanced Lighting services")
+
+    async def read_t2_palette(call: ServiceCall) -> dict[str, int | str]:
+        from ..zha_backend import ZHABackend
+        from ._helpers import _get_backend_for_entity
+
+        entity_id = call.data[ATTR_ENTITY_ID]
+        backend = _get_backend_for_entity(hass, entity_id)
+        if not isinstance(backend, ZHABackend) or not backend.is_current_zha_light(entity_id):
+            raise ServiceValidationError("Select a mapped ZHA T2 strip light")
+        return await backend.async_read_t2_palette(entity_id)
+
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "read_t2_palette",
+        read_t2_palette,
+        schema=vol.Schema({
+            vol.Required(ATTR_ENTITY_ID): vol.All(str, cv.entity_id, cv.entity_domain("light")),
+        }),
+        supports_response=SupportsResponse.ONLY,
+    )
 
     def _register(service_name: str, handler, schema) -> None:
         hass.services.async_register(

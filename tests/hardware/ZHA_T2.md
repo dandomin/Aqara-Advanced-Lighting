@@ -35,6 +35,36 @@ The tests resolve a synthetic zigpy device through the real quirk registry. They
 - Each preview replaces the entire strip. Fill unspecified zones with black. The encoder rejects oversized scenes rather than splitting, truncating or approximating them. Use fewer adjacent color changes. Effects require 1 to 8 non-black colors. Independent live speed writes and effect segment masks are unsupported.
 - Music uses the built-in microphone and five converter modes, without sensitivity writes. The service's default low sensitivity is a placeholder. Music enable and effect are read back. A preview first disables active music and verifies it. A later failure does not undo earlier successful writes. After a timeout or readback mismatch, check the actual device before retrying.
 
+## Manual palette diagnostic (offline tested only)
+
+After separate approval for hardware testing, an administrator can use Developer Tools > Actions.
+Replace the example with one registered ZHA T2 strip light. Use `data`, not a group or target.
+
+```yaml
+action: aqara_advanced_lighting.read_t2_palette
+data:
+  entity_id: light.example_strip
+```
+
+Request the response (use `response_variable: palette` in a script). Each call sends one
+uncached Read Attributes request for `0x0017` on endpoint 1, server `0xFC0F`, manufacturer
+`0x115F`, with no application retries. This bypasses the attribute-definition lookup that
+can raise `KeyError: 23` before transmission. It neither registers the attribute nor writes,
+starts effects, or polls.
+
+`zcl_type` is the returned ZCL type as a decimal integer. `payload_hex` is the serialized
+value alone, including length/count prefixes. For example, the **synthetic** type `65`
+and payload `0200ff` reconstruct `41 02 00 ff`. This is a zigpy reserialization, not a
+packet capture. Zigpy handles transaction matching and does not expose the original frame
+header through this API. Only one successful matching record with a lossless typed
+round-trip and at most 256 serialized value bytes is accepted. Supported forms are data,
+integers, bitmaps, enums, octet strings, nested arrays/sets/bags and structures of supported
+values. Text, floats, unknown types, malformed replies and timeouts fail without returning
+raw data. Failure does not establish that the attribute is absent.
+
+[Issue 33907](https://github.com/Koenkk/zigbee2mqtt/issues/33907) reports five XY pairs.
+The actual type and layout remain unknown. Do not infer coordinates or write support.
+
 ## Hardware checklist (pending, requires separate approval)
 
 1. Back up the instance and previous integration version. Save the existing controller configuration, automation references and pairing material privately. Confirm the vendor's Zigbee and Matter mode-switch and recovery instructions before changing anything. Changing mode may require a reset and recommissioning.

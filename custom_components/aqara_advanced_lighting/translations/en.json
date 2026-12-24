@@ -269,6 +269,16 @@
     }
   },
   "services": {
+    "read_t2_palette": {
+      "name": "Read T2 palette diagnostic",
+      "description": "Request the raw palette attribute once from a ZHA T2 strip. Requires an administrator and returns a response.",
+      "fields": {
+        "entity_id": {
+          "name": "Light entity",
+          "description": "A single ZHA T2 strip light."
+        }
+      }
+    },
     "set_dynamic_effect": {
       "name": "Set dynamic effect",
       "description": "Activate a dynamic RGB effect on Aqara lights. Use presets from the Aqara app or create custom effects with up to 8 colors.",
