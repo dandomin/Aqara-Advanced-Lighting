@@ -146,6 +146,315 @@ def backend(cluster):
         yield backend
 
 
+BASELINE = "4c0500" + "0200210100210200" * 5
+WRITE_SERVICE = "test_t2_palette"
+
+
+@pytest.fixture
+async def palette(hass, hass_admin_user, backend, cluster, tmp_path):
+    from homeassistant.core import Context
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+    from pytest_homeassistant.common import MockConfigEntry
+    from custom_components.aqara_advanced_lighting.services import async_setup_services
+
+    hass.config.config_dir = str(tmp_path)
+    storage = tmp_path / ".storage"
+    storage.mkdir(exist_ok=True)
+    backend.hass = hass
+    hass.data[DOMAIN] = {"entries": {"test": {"backend": backend}}, "entity_routing": {ENTITY: "test"}}
+    entry = MockConfigEntry(domain="zha", data={})
+    entry.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={("zha", str(cluster.endpoint.device.ieee))}
+    )
+    light = er.async_get(hass).async_get_or_create(
+        "light", "zha", "strip", suggested_object_id="strip", device_id=device.id, config_entry=entry
+    )
+    assert light.entity_id == ENTITY
+    await async_setup_services(hass)
+
+    async def call(mode, expected=BASELINE, user=hass_admin_user.id, **extra):
+        return await hass.services.async_call(
+            DOMAIN, WRITE_SERVICE,
+            {"entity_id": ENTITY, "mode": mode, "expected_original": expected, **extra},
+            blocking=True, return_response=True, context=Context(user_id=user),
+        )
+
+    state = SimpleNamespace(call=call, hass=hass, current=BASELINE, frames=[], writes=[],
+                            journal=storage / f"{DOMAIN}.t2_palette.json", hook=None)
+
+    async def request(**kwargs):
+        data = kwargs["data"]
+        assert kwargs["cluster"] == 0xFC0F and kwargs["expect_reply"] and kwargs["retries"] == 0
+        assert kwargs["timeout"] == 3.5
+        assert data[:3] == bytes.fromhex("045f11")
+        body = data[4:].hex()
+        state.frames.append(body)
+        if body == "001700":
+            response = "0117000048" + state.current
+        else:
+            assert body.startswith("02170048")
+            assert json.loads(state.journal.read_text())["original"] == BASELINE
+            state.current = body[8:]
+            state.writes.append(state.current)
+            response = "0400"
+        if state.hook:
+            response = await state.hook(body, response)
+        return cluster.deserialize(bytes.fromhex("1c5f11") + data[3:4] + bytes.fromhex(response))[1]
+
+    with patch.object(cluster.endpoint, "request", side_effect=request):
+        yield state
+
+
+async def test_palette_check(palette, hass):
+    from homeassistant.core import SupportsResponse
+
+    assert hass.services.supports_response(DOMAIN, WRITE_SERVICE) is SupportsResponse.ONLY
+    assert not palette.frames
+    assert await palette.call("check") == {"mode": "check", "verified": True}
+    assert palette.frames == ["001700", "001700", "02170048" + BASELINE, "001700"]
+    assert not palette.journal.exists()
+
+
+async def test_palette_trial(palette):
+    from custom_components.aqara_advanced_lighting.payload_builder import rgb_to_xy_bytes
+
+    with pytest.raises(HomeAssistantError):
+        await palette.call("seahawks")
+    assert not palette.frames
+    await palette.call("check")
+    result = await palette.call("seahawks")
+    assert result == {"mode": "seahawks", "verified": True, "restored": True}
+    colors = ["002244", "69be28", "a5acaf", "69be28", "002244"]
+    expected = "4c0500"
+    for color in colors:
+        xy = rgb_to_xy_bytes(*bytes.fromhex(color))
+        expected += "020021" + xy[:2][::-1].hex() + "21" + xy[2:][::-1].hex()
+    assert palette.writes == [BASELINE, expected, BASELINE]
+    assert palette.frames[4:] == [
+        "001700", "001700", "02170048" + expected, "001700",
+        "001700", "02170048" + BASELINE, "001700",
+    ]
+    assert not palette.journal.exists()
+    with pytest.raises(HomeAssistantError):
+        await palette.call("seahawks")
+    assert len(palette.writes) == 3
+
+
+@pytest.mark.parametrize("failure", ["timeout", "default", "rejected", "readback"])
+async def test_palette_failed_check(palette, failure):
+    async def hook(body, response):
+        if body.startswith("02"):
+            if failure == "timeout":
+                raise TimeoutError
+            if failure == "default":
+                return "0b0200"
+            if failure == "rejected":
+                return "04861700"
+        elif palette.writes and failure == "readback":
+            return "0117000048" + BASELINE.replace("0100", "0300")
+        return response
+
+    palette.hook = hook
+    with pytest.raises(HomeAssistantError, match="check"):
+        await palette.call("check")
+    assert palette.journal.exists()
+    palette.hook = None
+    with pytest.raises(HomeAssistantError):
+        await palette.call("seahawks")
+    assert await palette.call("restore") == {"mode": "restore", "restored": True, "wrote": False}
+    assert palette.writes == [BASELINE]
+    assert not palette.journal.exists()
+
+
+async def test_palette_guards(palette, hass_read_only_user, backend):
+    import voluptuous as vol
+    from homeassistant.exceptions import Unauthorized
+
+    with pytest.raises(Unauthorized):
+        await palette.call("check", user=hass_read_only_user.id)
+    with pytest.raises(HomeAssistantError):
+        await palette.call("check", user=None)
+    for payload in ("", BASELINE[:-2], BASELINE + "00", BASELINE.replace("21", "20"),
+                    BASELINE.replace("4c05", "4c04"), BASELINE.replace("0200", "0100")):
+        with pytest.raises(vol.Invalid):
+            await palette.call("check", payload)
+    with pytest.raises(vol.Invalid):
+        await palette.call("check", attribute=0x17)
+    with pytest.raises(vol.Invalid):
+        await palette.call("write")
+    with pytest.raises(HomeAssistantError):
+        await palette.call("restore")
+    async with backend._strip_operation(ENTITY):
+        with pytest.raises(HomeAssistantError, match="busy"):
+            async with asyncio.timeout(0.2):
+                await palette.call("check")
+    assert not palette.frames
+
+
+@pytest.mark.parametrize("when", ["before", "after_backup", "stale", "wrong_type", "disk"])
+async def test_palette_preflight(palette, backend, when):
+    async def hook(body, response):
+        if when == "stale" and len(palette.frames) == 2:
+            backend._entity_to_ieee.clear()
+        if when == "wrong_type":
+            return "011700004101ff"
+        if when == "before" or (when == "after_backup" and len(palette.frames) == 2):
+            return response.replace("210100", "210300")
+        return response
+
+    if when == "disk":
+        palette.journal.write_text("pending")
+    palette.hook = hook
+    with pytest.raises(HomeAssistantError):
+        await palette.call("check")
+    assert not palette.writes
+    if when == "disk":
+        assert palette.journal.read_text() == "pending"
+    else:
+        assert not palette.journal.exists()
+
+
+@pytest.mark.parametrize("fault", ["timeout", "wrong_readback", "default", "external", "restore_ack", "restore_read"])
+async def test_palette_rollback(palette, fault):
+    await palette.call("check")
+    original_frames = len(palette.frames)
+    external = BASELINE.replace("210100", "210300")
+
+    async def hook(body, response):
+        step = len(palette.frames) - original_frames
+        if step == 3:
+            if fault == "timeout":
+                raise TimeoutError
+            if fault == "default":
+                return "0b0200"
+        if step == 4:
+            if fault == "wrong_readback":
+                return "0117000048" + BASELINE
+            if fault == "external":
+                palette.current = external
+        if step == 6 and fault == "restore_ack":
+            palette.current = palette.writes[1]
+            raise TimeoutError
+        if step == 7 and fault == "restore_read":
+            return "0117000048" + external
+        return response
+
+    palette.hook = hook
+    failed_restore = fault in ("external", "restore_ack", "restore_read")
+    with pytest.raises(HomeAssistantError, match="restore not verified" if failed_restore else "original confirmed"):
+        await palette.call("seahawks")
+    assert palette.journal.exists() == failed_restore
+    palette.hook = None
+    if fault == "external":
+        assert palette.current == external
+        with pytest.raises(HomeAssistantError):
+            await palette.call("restore")
+        assert len(palette.writes) == 2 and palette.journal.exists()
+        return
+    if failed_restore:
+        from custom_components.aqara_advanced_lighting.services import async_setup_services
+        # Simulate loss of in-memory state; registration must not touch the strip.
+        count = len(palette.frames)
+        await async_setup_services(palette.hass)
+        assert len(palette.frames) == count
+        with pytest.raises(HomeAssistantError):
+            await palette.call("restore", external)
+        assert len(palette.frames) == count
+        result = await palette.call("restore")
+        assert result["wrote"] == (fault == "restore_ack")
+    assert not palette.journal.exists() and palette.current == BASELINE
+    assert palette.writes[-1] == BASELINE
+
+
+async def test_palette_trial_expired(palette):
+    from custom_components.aqara_advanced_lighting.services import palette as diagnostic
+
+    with patch.object(diagnostic, "monotonic", return_value=0):
+        await palette.call("check")
+    with patch.object(diagnostic, "monotonic", return_value=121):
+        with pytest.raises(HomeAssistantError):
+            await palette.call("seahawks")
+    assert palette.writes == [BASELINE]
+
+
+async def test_palette_stalled_trial(palette):
+    from custom_components.aqara_advanced_lighting.services import palette as diagnostic
+
+    async def hook(body, response):
+        if body.startswith("02") and len(palette.writes) == 2:
+            await asyncio.sleep(0.3)
+        return response
+
+    await palette.call("check")
+    palette.hook = hook
+    with patch.object(diagnostic, "_WRITE_LIMIT", 0.05):
+        with pytest.raises(HomeAssistantError, match="original confirmed"):
+            await palette.call("seahawks")
+    assert palette.current == BASELINE and not palette.journal.exists()
+
+
+async def test_palette_ambiguous_timeout_then_late_delivery(palette):
+    async def hook(body, response):
+        if body.startswith("02"):
+            palette.current = BASELINE
+            raise TimeoutError
+        return response
+
+    await palette.call("check")
+    palette.hook = hook
+    with pytest.raises(HomeAssistantError, match="recovery"):
+        await palette.call("seahawks")
+    assert palette.journal.exists()
+    palette.hook = None
+    palette.current = palette.writes[1]
+    assert (await palette.call("restore"))["wrote"]
+    assert palette.current == BASELINE and not palette.journal.exists()
+
+
+async def test_palette_different_admin_and_baseline(palette, hass_owner_user):
+    await palette.call("check")
+    with pytest.raises(HomeAssistantError):
+        await palette.call("seahawks", user=hass_owner_user.id)
+    await palette.call("check")
+    palette.current = BASELINE.replace("210100", "210400")
+    with pytest.raises(HomeAssistantError):
+        await palette.call("seahawks", palette.current)
+    assert palette.writes == [BASELINE, BASELINE]
+
+
+async def test_palette_cancellation_and_overlap(palette):
+    await palette.call("check")
+    writing, release = asyncio.Event(), asyncio.Event()
+    restoring, finish = asyncio.Event(), asyncio.Event()
+
+    async def hook(body, response):
+        if body.startswith("02"):
+            if len(palette.writes) == 2:
+                writing.set()
+                await release.wait()
+            else:
+                restoring.set()
+                await finish.wait()
+        return response
+
+    palette.hook = hook
+    task = asyncio.create_task(palette.call("seahawks"))
+    async with asyncio.timeout(5):
+        await writing.wait()
+        task.cancel()
+        release.set()
+        await restoring.wait()
+        task.cancel()
+        with pytest.raises(HomeAssistantError, match="already running"):
+            await palette.call("restore")
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert palette.writes[-1] == BASELINE and len(palette.writes) == 3
+    assert not palette.journal.exists()
+
+
 async def test_palette_service(hass, backend, cluster):
     import voluptuous as vol
     from homeassistant.core import SupportsResponse

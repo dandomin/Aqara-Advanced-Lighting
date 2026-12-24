@@ -82,6 +82,7 @@ from .dynamic_scene import (
     handle_stop_dynamic_scene,
 )
 from .music_sync import handle_set_music_sync
+from .palette import XY_PAYLOAD, PaletteDiagnostic
 from .circadian import (
     handle_resume_entity_control,
     handle_start_circadian_mode,
@@ -111,6 +112,19 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         read_t2_palette,
         schema=vol.Schema({
             vol.Required(ATTR_ENTITY_ID): vol.All(str, cv.entity_id, cv.entity_domain("light")),
+        }),
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "test_t2_palette",
+        PaletteDiagnostic(hass).handle,
+        schema=vol.Schema({
+            vol.Required(ATTR_ENTITY_ID): vol.All(str, cv.entity_id, cv.entity_domain("light")),
+            vol.Required("mode"): vol.In(("check", "seahawks", "restore")),
+            vol.Required("expected_original"): vol.All(str, vol.Match(XY_PAYLOAD)),
         }),
         supports_response=SupportsResponse.ONLY,
     )

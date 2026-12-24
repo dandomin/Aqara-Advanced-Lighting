@@ -13,6 +13,32 @@ read_t2_palette:
           domain: light
           integration: zha
 
+test_t2_palette:
+  name: Test T2 palette write
+  description: Administrator only. Writes device state. Run check first, then a separate temporary trial. Restore requires a pending backup.
+  fields:
+    entity_id:
+      name: Light entity
+      description: One registered ZHA T2 strip light.
+      required: true
+      selector:
+        entity:
+          domain: light
+          integration: zha
+    mode:
+      name: Operation
+      description: Check rewrites the original. Seahawks tests a fixed palette and attempts restoration. Restore only reconciles a pending backup.
+      required: true
+      selector:
+        select:
+          options: [check, seahawks, restore]
+    expected_original:
+      name: Expected original payload
+      description: Original lowercase payload_hex from read_t2_palette, without the type byte. Keep a private copy.
+      required: true
+      selector:
+        text:
+
 set_dynamic_effect:
   name: Set dynamic effect
   description: Activate a dynamic RGB effect on Aqara lights. Use presets from the Aqara app or create custom effects with up to 8 colors.

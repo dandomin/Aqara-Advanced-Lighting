@@ -269,6 +269,24 @@
     }
   },
   "services": {
+    "test_t2_palette": {
+      "name": "Test T2 palette write",
+      "description": "Administrator only. Writes device state. Run check first, then a separate temporary trial. Restore requires a pending backup.",
+      "fields": {
+        "entity_id": {
+          "name": "Light entity",
+          "description": "One registered ZHA T2 strip light."
+        },
+        "mode": {
+          "name": "Operation",
+          "description": "Check rewrites the original. Seahawks tests a fixed palette and attempts restoration. Restore only reconciles a pending backup."
+        },
+        "expected_original": {
+          "name": "Expected original payload",
+          "description": "Original lowercase payload_hex from read_t2_palette, without the type byte. Keep a private copy."
+        }
+      }
+    },
     "read_t2_palette": {
       "name": "Read T2 palette diagnostic",
       "description": "Request the raw palette attribute once from a ZHA T2 strip. Requires an administrator and returns a response.",

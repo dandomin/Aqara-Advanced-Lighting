@@ -35,7 +35,7 @@ The tests resolve a synthetic zigpy device through the real quirk registry. They
 - Each preview replaces the entire strip. Fill unspecified zones with black. The encoder rejects oversized scenes rather than splitting, truncating or approximating them. Use fewer adjacent color changes. Effects require 1 to 8 non-black colors. Independent live speed writes and effect segment masks are unsupported.
 - Music uses the built-in microphone and five converter modes, without sensitivity writes. The service's default low sensitivity is a placeholder. Music enable and effect are read back. A preview first disables active music and verifies it. A later failure does not undo earlier successful writes. After a timeout or readback mismatch, check the actual device before retrying.
 
-## Manual palette diagnostic (offline tested only)
+## Manual palette read
 
 After separate approval for hardware testing, an administrator can use Developer Tools > Actions.
 Replace the example with one registered ZHA T2 strip light. Use `data`, not a group or target.
@@ -63,7 +63,62 @@ values. Text, floats, unknown types, malformed replies and timeouts fail without
 raw data. Failure does not establish that the attribute is absent.
 
 [Issue 33907](https://github.com/Koenkk/zigbee2mqtt/issues/33907) reports five XY pairs.
-The actual type and layout remain unknown. Do not infer coordinates or write support.
+One reported hardware read returned type 72 (`0x48`), an array of five structures
+(`0x4c`), each containing two little-endian uint16 values (`0x21`). That establishes
+the shape for one device, not write support, color interpretation or firmware compatibility.
+
+## Controlled palette write (offline tests only)
+
+**Requires separate hardware approval.** Even `check` writes the device. Work attended,
+with no competing controllers, effects or automations. Do not reload or restart during
+the experiment. Keep the original read privately outside HA. HA may retain action inputs
+in traces or history. Never publish recovery files or device identifiers.
+
+1. Use the read action above. Stop unless the type is 72 and the payload has exactly
+   five XY structures. Copy `payload_hex` unchanged, without the `48` type byte.
+2. As an administrator, request a response in Developer Tools > Actions. Replace both
+   placeholders. This operation rejects an absent user context and accepts no custom colors.
+
+```yaml
+action: aqara_advanced_lighting.test_t2_palette
+data:
+  entity_id: light.example_strip
+  mode: check
+  expected_original: "<original lowercase payload_hex>"
+```
+
+3. Require `mode: check` and `verified: true`. This rewrites the unchanged original once.
+   Both check and trial compare fresh reads before and after saving the recovery record.
+   Each write requires a successful Write Attributes Response and an exact uncached
+   readback. Default responses do not count. No application retries or polling.
+4. Only if separately authorized, repeat with `mode: seahawks` within 120 seconds,
+   using the same administrator, light and original. The check is single-use and does
+   not survive reload. The fixed sequence is navy `#002244`, green `#69BE28`, grey
+   `#A5ACAF`, green, navy. The encoder uses sRGB D65 xy scaled by 65535, not brightness.
+   It holds for two seconds after verification, then attempts guarded restoration even
+   on errors or cancellation. Require `verified: true` and `restored: true`. This does
+   not start music, change microphone state or activate a scene. A visible effect is
+   not guaranteed. Read back independently before resuming normal use.
+
+### Recovery and limits
+
+The integration exclusively creates `.storage/aqara_advanced_lighting.t2_palette.json`
+with private permissions and syncs and verifies it before writing. It stores the target
+IEEE, operation, original and fixed test payload. A pending file prevents another test.
+There are no startup writes. After a failure, crash or uncertain delivery, let outstanding
+traffic settle and read the device. Use the same action with `mode: restore` and the
+**original** saved input, not the current trial value. Only a matching local record and
+strip qualify. If already original, the action clears the record without writing. Only a
+pending trial whose current value exactly matches the test permits a restore write.
+Check `restored: true` and `wrote`. A check-only record never authorizes a changed write.
+If the file is damaged or values differ, stop for manual review. Do not force a retry.
+
+An uninterrupted HA process shields in-flight writes and cleanup from caller cancellation.
+Requests use 3.5-second timeouts; a write plus readback has an eight-second limit and
+cleanup has a separate twelve-second limit. The two seconds are not a hard bound on
+device state. Power loss, delayed delivery, a lost route, firmware rejection or failed
+restore can leave the test palette active. Zigbee has no atomic compare-and-swap here:
+another writer between read and write, or one setting identical bytes, cannot be detected.
 
 ## Hardware checklist (pending, requires separate approval)
 
